@@ -1,15 +1,17 @@
 // Amigos: agregá amigos por su auth y mirá cuándo están conectados y en qué sala están.
 //
 // Funciona entre jugadores de node-haxball-client que usan este plugin, a través de un servidor de
-// presencia (la carpeta friends-server del repositorio del cliente; cualquiera puede hostear uno).
-// Probás quién sos firmando un desafío con tu auth key de Haxball. Agregar a alguien le manda una solicitud: son amigos cuando la acepta. Los amigos
-// ven si estás conectado, en qué sala, tu nombre y tu avatar (el de Ajustes → Misc).
+// presencia: https://github.com/fedro47/amigos-haxball-server (cualquiera puede hostear uno y
+// cambiarlo en la opción "servidor").
+// Probás quién sos firmando un desafío con tu auth key de Haxball: la clave nunca sale de tu
+// computadora, solo la firma. Agregar a alguien le manda una solicitud: son amigos cuando la acepta.
+// Los amigos ven si estás conectado, en qué sala, tu nombre y tu avatar (el de Ajustes → Misc).
 //
 // Con la API v4 del cliente (app.getMyPlayer, app.signWithAuth) el cliente firma y el plugin nunca ve
 // la clave. En clientes anteriores (2.1.0, API v3) el plugin lee el auth de los datos del jugador y
 // firma él mismo, así funciona con la versión publicada del cliente.
 
-// El servidor que usa todo el mundo (friends-server/worker, publicado en Cloudflare).
+// El servidor que usa todo el mundo (la versión para Cloudflare de amigos-haxball-server).
 const DEFAULT_SERVER = "wss://amigos-haxball.fedro.workers.dev";
 // El valor por defecto de versiones anteriores: quien lo tenga guardado pasa al servidor publicado.
 const OLD_DEFAULT_SERVER = "ws://localhost:8787";
@@ -20,10 +22,10 @@ module.exports = function (API) {
   const { Plugin, VariableType } = API;
   Object.setPrototypeOf(this, Plugin.prototype);
   Plugin.call(this, "Amigos", false, {
-    version: "1.5",
+    version: "1.6",
     author: "fedro47",
     description: `Agregá amigos por su auth y mirá cuándo están conectados, en qué sala y con qué avatar, con un botón para unirte a su sala.
-Agregar a alguien le manda una solicitud que tiene que aceptar.
+Agregar a alguien le manda una solicitud que tiene que aceptar. Desde tu sala podés invitar a un amigo conectado.
 Funciona entre jugadores de este cliente que tengan este plugin y usen el mismo servidor.
 Abrí la lista con el botón "Amigos" o con la tecla F6.`,
   });
@@ -134,7 +136,7 @@ module.exports.client = function (app) {
     sandbox: "En el sandbox", replay: "Viendo una repetición", nickname: "En el menú", game: "En una sala",
   };
   const AUTH = /^[A-Za-z0-9_-]{43}$/;
-  const MAX_AVATAR = 2 * 1024 * 1024; // igual que en el servidor
+  const MAX_AVATAR = 10 * 1024 * 1024; // igual que en el servidor (y que el cliente para el avatar)
 
   // ── Amigos guardados ───────────────────────────────────────────────────────
   // La lista que agregaste (con el nombre que le pusiste) se guarda acá; el servidor sabe cuáles
@@ -238,7 +240,7 @@ module.exports.client = function (app) {
     }
     if (job !== avatarJob || !welcomed) return;
     if (!blob || blob.size > MAX_AVATAR) {
-      if (blob) console.warn("Amigos: tu avatar pesa más de 2 MB, no se comparte");
+      if (blob) console.warn("Amigos: tu avatar pesa más de 10 MB, no se comparte");
       if (serverAvatar) {
         send({ t: "avatarClear" });
         serverAvatar = null;
@@ -349,6 +351,9 @@ module.exports.client = function (app) {
         case "unfriended":
           if (AUTH.test(msg.auth)) forget(msg.auth);
           break;
+        case "invite":
+          onInvite(msg);
+          break;
         case "error":
           console.warn("Amigos: error del servidor:", msg.message);
           break;
@@ -385,6 +390,22 @@ module.exports.client = function (app) {
     }
     ws.send(JSON.stringify({ t: "ping" }));
   }, 30000);
+
+  // En el celular la app se suspende en segundo plano y la conexión se corta: al volver (o al volver
+  // la red) se reconecta enseguida, sin esperar el próximo reintento (que puede ser de un minuto).
+  function wakeUp() {
+    if (stopped || document.visibilityState === "hidden") return;
+    if (!ws && !elsewhere && connState !== "badUrl") {
+      clearTimeout(retryTimer);
+      retryMs = 2000;
+      connect();
+    } else if (ws?.readyState === WebSocket.OPEN && Date.now() - lastHeard > 20000) {
+      ws.send(JSON.stringify({ t: "ping" })); // si no contesta, el control de cada 30 s la da por muerta
+    }
+  }
+  document.addEventListener("visibilitychange", wakeUp);
+  window.addEventListener("online", wakeUp);
+  window.addEventListener("focus", wakeUp);
 
   function scheduleRetry() {
     clearTimeout(retryTimer);
@@ -468,8 +489,16 @@ module.exports.client = function (app) {
   }
 
   // ── Acciones de la lista ───────────────────────────────────────────────────
+  // El auth de un texto pegado: el texto entero, o el auth que haya adentro ("mi auth es ...").
+  function authIn(text) {
+    const t = String(text || "").trim();
+    if (AUTH.test(t)) return t;
+    const found = t.match(/(?:^|[^A-Za-z0-9_-])([A-Za-z0-9_-]{43})(?![A-Za-z0-9_-])/);
+    return found ? found[1] : t;
+  }
+
   function addFriend(auth, alias = "") {
-    auth = String(auth || "").trim();
+    auth = authIn(auth);
     if (!AUTH.test(auth)) return "Ese auth no es válido (tiene que tener 43 caracteres).";
     if (auth === me().auth) return "Ese es tu propio auth.";
     const existing = findFriend(auth);
@@ -513,6 +542,61 @@ module.exports.client = function (app) {
     if (renaming === auth) renaming = null;
     saveStore();
     render();
+  }
+
+  // Unirse a una sala aunque ya estés en otra: primero salís de la tuya (los clientes hasta 2.1.0
+  // no se mueven de sala si no).
+  let joinTimer = null;
+  function joinRoom(roomId) {
+    if (!roomId) return;
+    clearTimeout(joinTimer);
+    invites.forEach((inv, from) => { if (inv.room.id === roomId) invites.delete(from); });
+    confirmingJoin = null;
+    if (app.room && typeof app.navigate === "function") {
+      app.navigate("roomList");
+      joinTimer = setTimeout(() => app.joinRoom(roomId), 300);
+    } else {
+      app.joinRoom(roomId);
+    }
+    render();
+  }
+  // Si sos el host, irte cierra tu sala: el botón pide confirmación primero.
+  let confirmingJoin = null; // auth del amigo (o "inv:" + auth de la invitación) que pidió confirmar
+  function joinButton(key, roomId, label = "Unirse") {
+    // Se decide al tocarlo (no al dibujarlo): pudiste haber creado tu sala después.
+    if (!(app.room?.isHost && confirmingJoin === key)) {
+      return button(label, () => {
+        if (app.room?.isHost) {
+          confirmingJoin = key;
+          render();
+        } else {
+          joinRoom(roomId);
+        }
+      }, "ok sm");
+    }
+    return el("span", { class: "hbf-row" },
+      button("Cerrar mi sala", () => joinRoom(roomId), "no sm"),
+      button("✕", () => { confirmingJoin = null; render(); }, "sm"));
+  }
+
+  // Invitaciones: from → { name, room, until }. Duran unos minutos.
+  const invites = new Map();
+  const INVITE_FOR = 5 * 60000;
+  function onInvite(msg) {
+    if (!AUTH.test(msg.from) || !relations?.friends.has(msg.from) || !msg.room?.id) return;
+    invites.set(msg.from, { name: text(msg.name), room: msg.room, until: Date.now() + INVITE_FOR });
+    const who = displayName(msg.from);
+    const where = msg.room.name || "su sala";
+    app.toast(`${who} te invita a ${where}`, { duration: 5000 });
+    if (app.room) app.notice(`👥 ${who} te invita a ${where}: abrí Amigos para unirte`);
+    render();
+  }
+  const sentInvites = new Map(); // auth → hasta cuándo se muestra "Invitado"
+  function invite(auth) {
+    send({ t: "invite", to: auth });
+    sentInvites.set(auth, Date.now() + 4000);
+    render();
+    setTimeout(render, 4100);
   }
 
   function declineRequest(auth) {
@@ -632,6 +716,21 @@ module.exports.client = function (app) {
 .hbf-grip { position: absolute; right: 0; bottom: 0; width: 18px; height: 18px; cursor: nwse-resize; touch-action: none;
   background: linear-gradient(135deg, transparent 50%, var(--text-muted, #888) 50%, var(--text-muted, #888) 58%, transparent 58%, transparent 70%, var(--text-muted, #888) 70%, var(--text-muted, #888) 78%, transparent 78%); opacity: .7; }
 .hbf-grip:hover { opacity: 1; }
+.hbf-sent { font-size: 12px; font-weight: 700; color: var(--btn-success-hover, #46b83d); white-space: nowrap; flex: none; }
+.hbf-item .hbf-row { gap: 4px; flex: none; }
+/* Pantallas táctiles: sin mouse no hay "pasar por encima", así que todo se ve y es más grande. */
+@media (hover: none) {
+  .hbf-x { visibility: visible; font-size: 16px; padding: 6px 9px; }
+  .hbf-btn { height: 36px; }
+  .hbf-btn.sm { height: 32px; padding: 0 12px; }
+  .hbf-icon { width: 36px; height: 36px; font-size: 18px; }
+  .hbf-panel input { height: 38px; font-size: 16px; }
+  .hbf-item { padding: 8px; }
+}
+/* Pantalla chica (celular): el panel ocupa el costado entero y no se arrastra. */
+.hbf-panel.hbf-compact { border-radius: 0; }
+.hbf-panel.hbf-compact .hbf-head { cursor: default; }
+.hbf-panel.hbf-compact .hbf-grip { display: none; }
 `;
   document.head.appendChild(style);
 
@@ -711,7 +810,8 @@ module.exports.client = function (app) {
       const copy = { label: "Copiar auth", run: () => writeClipboard(auth).then(() => app.toast("Auth copiado", { duration: 1200 })) };
       if (kind === "friend") {
         items = [
-          { label: "Unirse a su sala", disabled: !room, run: () => app.joinRoom(room) },
+          { label: "Unirse a su sala", disabled: !room, run: () => joinRoom(room) },
+          { label: "Invitar a mi sala", disabled: !canInvite(auth), run: () => invite(auth) },
           copy,
           { label: "Cambiar nombre", run: () => startRename(auth) },
           "-",
@@ -756,8 +856,17 @@ module.exports.client = function (app) {
   const saveLayout = () => localStorage.setItem(LAYOUT_KEY, JSON.stringify(layout));
 
   // Lo deja entero dentro de la ventana (o lo más que se pueda) y lo dibuja ahí.
+  const isCompact = () => window.innerWidth < 600 || window.innerHeight < 420;
   function applyLayout() {
     const vw = window.innerWidth, vh = window.innerHeight;
+    panel.classList.toggle("hbf-compact", isCompact());
+    if (isCompact()) {
+      // Pegado a la derecha, alto completo: en el celular no hay lugar para moverlo.
+      const w = Math.min(vw, 400);
+      Object.assign(panel.style, { left: vw - w + "px", top: "0px", width: w + "px", height: layout.min ? "auto" : vh + "px" });
+      panel.classList.toggle("hbf-min", !!layout.min);
+      return;
+    }
     layout.w = Math.round(Math.max(MIN_W, Math.min(Number(layout.w) || 340, vw - 8)));
     layout.h = Math.round(Math.max(MIN_H, Math.min(Number(layout.h) || 480, vh - 8)));
     if (layout.x == null || !Number.isFinite(Number(layout.x))) layout.x = vw - layout.w - 16;
@@ -776,7 +885,7 @@ module.exports.client = function (app) {
   // panel en ese momento: el panel queda pegado al punto que agarraste.
   let endDrag = null;
   function drag(e, onMove) {
-    if (e.button !== 0) return;
+    if (e.button !== 0 || isCompact()) return;
     e.preventDefault();
     const px = e.clientX, py = e.clientY;
     const start = { ...layout };
@@ -831,7 +940,7 @@ module.exports.client = function (app) {
     el("span", { class: "hbf-title", textContent: "👥 Amigos" }), headBadge, headReq, headState, minBtn,
     el("button", { class: "hbf-icon", textContent: "✕", title: "Cerrar (F6)", onclick: () => { panel.hidden = true; } }));
   head.addEventListener("pointerdown", (e) => {
-    if (e.target.closest("button")) return;
+    if (e.target.closest("button") || isCompact()) return;
     drag(e, (dx, dy, s) => { layout.x = s.x + dx; layout.y = s.y + dy; });
   });
   head.addEventListener("dblclick", (e) => {
@@ -860,14 +969,31 @@ module.exports.client = function (app) {
   grip.addEventListener("pointerdown", (e) => drag(e, (dx, dy, s) => { layout.w = s.w + dx; layout.h = s.h + dy; }));
   panel.append(head, body, grip);
 
+  // Las fotos ya cargadas se reusan (un elemento por foto): un GIF no vuelve a empezar ni se
+  // descarga de nuevo cada vez que se redibuja el panel.
+  const pics = new Map(); // url → <img>
+  const brokenPics = new Set();
+  const usedPics = new Set(); // las que ya se pusieron en este redibujo
   // Avatar redondo: la foto, o la inicial si no hay; con el punto de estado si se pide.
   function avatar(auth, hash, dot = null) {
     const name = displayName(auth);
     const pic = el("div", { class: "hbf-pic", textContent: (name.replace(/[^\p{L}\p{N}]/gu, "")[0] || "?").toUpperCase() });
     const url = avatarUrl(auth, hash);
-    if (url) {
-      const img = el("img", { src: url, alt: "", draggable: false });
-      img.onerror = () => img.remove();
+    if (url && !brokenPics.has(url)) {
+      let img = pics.get(url);
+      // La misma foto dos veces en el panel (invitación y lista): la segunda es una copia.
+      if (img && usedPics.has(url)) img = img.cloneNode();
+      else if (img) usedPics.add(url);
+      if (!img) {
+        usedPics.add(url);
+        img = el("img", { src: url, alt: "", draggable: false });
+        img.onerror = () => {
+          brokenPics.add(url);
+          pics.delete(url);
+          render();
+        };
+        pics.set(url, img);
+      }
       pic.textContent = "";
       pic.append(img);
     }
@@ -907,6 +1033,12 @@ module.exports.client = function (app) {
     saveStore();
     renaming = null;
     render();
+  }
+
+  // Se puede invitar a un amigo conectado que no está con vos, si estás en una sala que compartís.
+  function canInvite(auth) {
+    const mine = myStatus().room?.id;
+    return !!(mine && welcomed && presence.has(auth) && presence.get(auth).status?.room?.id !== mine);
   }
 
   function friendRow(auth) {
@@ -960,7 +1092,12 @@ module.exports.client = function (app) {
     return el("div", { class: `hbf-item ${p ? "" : "off"}`, title: auth, data: { auth, kind: "friend", room: room?.id && !sameRoom ? room.id : "" } },
       avatar(auth, p?.avatar ?? info?.avatar, p ? (inGame ? "game" : "on") : ""),
       el("div", { class: "hbf-info" }, el("div", { class: "hbf-name", textContent: displayName(auth) }), sub),
-      room?.id && !sameRoom ? button("Unirse", () => app.joinRoom(room.id), "ok sm") : null,
+      room?.id && !sameRoom ? joinButton(auth, room.id) : null,
+      canInvite(auth)
+        ? (sentInvites.get(auth) ?? 0) > Date.now()
+          ? el("span", { class: "hbf-sent", textContent: "Invitado ✓" })
+          : button("Invitar", () => invite(auth), "sm")
+        : null,
       el("button", { class: "hbf-x", textContent: "✕", title: "Quitar amigo", onclick: () => {
         confirmingRemove = auth;
         render();
@@ -976,8 +1113,12 @@ module.exports.client = function (app) {
     headBadge.textContent = String(presence.size);
     headBadge.hidden = !presence.size;
     const incomingCount = relations?.incoming.size ?? 0;
-    headReq.textContent = `${incomingCount} solicitud${incomingCount === 1 ? "" : "es"}`;
-    headReq.hidden = !incomingCount || !layout.min;
+    const inviteCount = invites.size;
+    headReq.textContent = [
+      incomingCount ? `${incomingCount} solicitud${incomingCount === 1 ? "" : "es"}` : "",
+      inviteCount ? `${inviteCount} invitación${inviteCount === 1 ? "" : "es"}` : "",
+    ].filter(Boolean).join(" · ");
+    headReq.hidden = !(incomingCount || inviteCount) || !layout.min;
     minBtn.textContent = layout.min ? "▢" : "–";
     minBtn.title = layout.min ? "Expandir" : "Minimizar";
     if (panel.hidden || layout.min) return;
@@ -986,6 +1127,7 @@ module.exports.client = function (app) {
       return;
     }
     renderLater = false;
+    usedPics.clear();
 
     const scroll = body.scrollTop;
     const focused = document.activeElement?.dataset?.hbf;
@@ -1009,6 +1151,17 @@ module.exports.client = function (app) {
         setTimeout(() => { copyBtn.textContent = "Copiar"; }, 1500);
       });
     }, "sm");
+
+    const now = Date.now();
+    for (const [from, inv] of invites) if (inv.until < now || !relations?.friends.has(from)) invites.delete(from);
+    const inviteRows = [...invites].map(([from, inv]) =>
+      el("div", { class: "hbf-item req", title: inv.room.name || "", data: { auth: from, kind: "invite", room: inv.room.id } },
+        avatar(from, presence.get(from)?.avatar ?? relations?.friends.get(from)?.avatar),
+        el("div", { class: "hbf-info" },
+          el("div", { class: "hbf-name", textContent: displayName(from) }),
+          el("div", { class: "hbf-sub" }, "Te invita a ", el("b", { textContent: inv.room.name || "su sala" }), inv.room.password ? " · 🔒" : "")),
+        joinButton("inv:" + from, inv.room.id),
+        button("✕", () => { invites.delete(from); render(); }, "sm")));
 
     const incoming = [...(relations?.incoming ?? [])].map(([auth, r]) =>
       el("div", { class: "hbf-item req", title: auth, data: { auth, kind: "incoming" } },
@@ -1039,6 +1192,7 @@ module.exports.client = function (app) {
         button("Cancelar", () => removeFriend(auth), "sm")));
 
     body.replaceChildren(...[
+      ...(inviteRows.length ? [el("div", { class: "hbf-section", textContent: `Invitaciones (${inviteRows.length})` }), el("div", { class: "hbf-list" }, inviteRows)] : []),
       el("div", { class: "hbf-section", textContent: "Vos" }),
       el("div", { class: "hbf-me" },
         avatar(myself.auth || "?", myself.auth && app.variables.compartirAvatar ? serverAvatar : null),
@@ -1077,6 +1231,15 @@ module.exports.client = function (app) {
     render();
   }
 
+  // Con mouse, "lo estás usando" es tenerlo encima; en el celular (donde :hover queda pegado
+  // después de tocar) es haberlo tocado hace poco.
+  const canHover = window.matchMedia?.("(hover: hover)").matches ?? true;
+  let lastTouch = 0;
+  const touched = () => { lastTouch = Date.now(); };
+  panel.addEventListener("pointerdown", touched);
+  panel.addEventListener("wheel", touched, { passive: true });
+  body.addEventListener("scroll", touched, { passive: true });
+
   // Si cambiás el nick, tus amigos ven el nuevo. Y "hace X min" se actualiza solo.
   const everyFewSeconds = setInterval(() => {
     const name = me().name;
@@ -1085,7 +1248,8 @@ module.exports.client = function (app) {
       send({ t: "name", name });
     }
     // No mientras lo usás: un redibujo entre apretar y soltar el mouse se comería el clic.
-    if (!panel.hidden && !endDrag && !panel.matches(":hover") && document.activeElement?.closest?.(".hbf-panel") == null) render();
+    const usingIt = Date.now() - lastTouch < 4000 || (canHover && panel.matches(":hover"));
+    if (!panel.hidden && !endDrag && !usingIt && document.activeElement?.closest?.(".hbf-panel") == null) render();
   }, 5000);
 
   // ── Conexiones con el cliente ──────────────────────────────────────────────
@@ -1102,10 +1266,12 @@ module.exports.client = function (app) {
   app.on("beforeJoin", ({ roomId }) => { lastJoinId = roomId; });
   app.on("screenChanged", () => { sendStatus(); render(); });
   app.on("roomJoined", () => {
+    confirmingJoin = null;
     if (noAuth) reconnect();
     else sendStatus();
+    render(); // aparecen los botones de invitar
   });
-  app.on("roomLeft", () => { lastJoinId = null; sendStatus(); });
+  app.on("roomLeft", () => { lastJoinId = null; confirmingJoin = null; sendStatus(); render(); });
   try {
     app.on("avatarChanged", () => { syncAvatar().then(render); }); // API v3
   } catch {
@@ -1144,6 +1310,10 @@ module.exports.client = function (app) {
     clearInterval(watchSettings);
     clearInterval(everyFewSeconds);
     clearInterval(keepAlive);
+    clearTimeout(joinTimer);
+    document.removeEventListener("visibilitychange", wakeUp);
+    window.removeEventListener("online", wakeUp);
+    window.removeEventListener("focus", wakeUp);
     window.removeEventListener("resize", onWindowResize);
     window.removeEventListener("pointerdown", onOutside, true);
     window.removeEventListener("pointerup", endPress, true);
